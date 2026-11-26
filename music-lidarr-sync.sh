@@ -325,7 +325,12 @@ diagnose_case_c() {
                 hint="Lidarr accepts all $nfiles files but has not linked them — run Manual Import on $lpath"
             fi
         fi
-        printf '%s\n' "$row" | awk -F'\t' -v OFS='\t' -v h="$hint" '{sub(/ — needs RefreshArtist$/, " — " h, $6); print}'
+        # Plain-string splice, not sub(): "&" in a path or reason would be
+        # expanded as the matched text, and -v would eat backslashes.
+        printf '%s\n' "$row" | HINT="$hint" awk -F'\t' -v OFS='\t' '{
+            s = " — needs RefreshArtist"; n = length($6) - length(s)
+            if (n >= 0 && substr($6, n + 1) == s) $6 = substr($6, 1, n) " — " ENVIRON["HINT"]
+            print }'
     done < "$REPORT_TSV" > "$tmp" && mv "$tmp" "$REPORT_TSV"
 }
 
