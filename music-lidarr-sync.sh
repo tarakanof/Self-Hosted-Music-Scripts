@@ -290,6 +290,101 @@ D=$(echo "$counts" | awk -F'[\t=]' '/^COUNTS/{print $9}')
 E=$(echo "$counts" | awk -F'[\t=]' '/^COUNTS/{print $11}')
 G=$(echo "$counts" | awk -F'[\t=]' '/^COUNTS/{print $13}')
 
+# ----- Phase 3b: check Case E against where Lidarr's files really are -----
+# The name match above cannot pair two kinds of rows, which then surface as a
+# false "files not on disk" alarm:
+#   - files under Compilations/Soundtracks, which only the beets side excludes;
+#   - a beets album with no MusicBrainz ID whose title differs from Lidarr's
+#     (e.g. "Requiem Mass (Deluxe Edition)" vs "Requiem"): the same folder is
+#     reported twice, once as E and once as G.
+# Ask Lidarr where each E album's files are, then reclassify:
+#   any file missing on disk           -> E, with the missing count
+#   files in a G row's folder          -> D, merged with that G row (dropped)
+#   excluded namespace, or a subfolder of a matched beets album -> X, not counted
+#   files on disk, no beets album      -> E, says so
+recheck_case_e() {
+    local efiles="$REPORT_TSV.efiles" estats="$REPORT_TSV.estats" tmp="$REPORT_TSV.tmp" l p
+    local -a args=()
+    while IFS= read -r l; do args+=(--data-urlencode "albumId=$l"); done < <(
+        awk -F'\t' '$1 == "E" && match($6, /lid=[0-9]+/) { print substr($6, RSTART + 4, RLENGTH - 4) }' "$REPORT_TSV")
+    [ "${#args[@]}" -gt 0 ] || return 0
+    if ! curl -sf --max-time 60 -G -H "X-Api-Key: $KEY" "$LIDARR_URL/api/v1/trackfile" "${args[@]}" \
+            | jq -er '.[] | [.albumId, .path] | @tsv' > "$efiles"; then
+        log "WARN: could not list Lidarr track files; Case E rows left unchecked"
+        rm -f "$efiles"; return 0
+    fi
+    # lid <TAB> folder (beets-side path) <TAB> 1 if the file exists on disk
+    while IFS=$'\t' read -r l p; do
+        p="$CONTAINER_MUSIC_ROOT${p#"$LIDARR_MUSIC_ROOT"}"
+        printf '%s\t%s\t%d\n' "$l" "${p%/*}" "$([ -e "$(container_music_to_host_path "$p")" ] && echo 1 || echo 0)"
+    done < "$efiles" > "$estats"
+
+    awk -F'\t' -v OFS='\t' -v root="$CONTAINER_MUSIC_ROOT" '
+    FILENAME == ARGV[1] {                 # per-file stats; keep the majority folder
+        nf[$1]++; if (!$3) miss[$1]++
+        k = $1 SUBSEP $2
+        if (++dc[k] > best[$1]) { best[$1] = dc[k]; dir[$1] = $2 }
+        next
+    }
+    FILENAME == ARGV[2] { brg[$1] = $5; next }                  # beets albums
+    FILENAME == ARGV[3] { lt[$1] = $4; lfaid[$1] = $5; ltf[$1] = $8; ltc[$1] = $9; next }
+    {                                                           # the report
+        row[++nr] = $0
+        if ($1 == "G") gbid[$5] = $2
+        else if ($1 != "E") mpath[$5] = 1
+    }
+    END {
+        for (i = 1; i <= nr; i++) {
+            split(row[i], f, "\t")
+            if (f[1] != "E" || !match(f[6], /lid=[0-9]+/)) continue
+            l = substr(f[6], RSTART + 4, RLENGTH - 4)
+            if (!(l in nf)) continue
+            d = dir[l]
+            if (miss[l] > 0) {
+                row[i] = sprintf("E\t-\t%s\t%s\t%s\tlid=%s files=%d/%d (%d of %d Lidarr files missing on disk)",
+                    f[3], f[4], d, l, ltf[l], ltc[l], miss[l], nf[l])
+            } else if (index(d, root "/Compilations/") == 1 || index(d, root "/Soundtracks/") == 1) {
+                row[i] = sprintf("X\t-\t%s\t%s\t%s\tlid=%s excluded namespace (not compared)", f[3], f[4], d, l)
+            } else if (d in gbid) {
+                b = gbid[d]; drop[d] = 1
+                if (brg[b] == "" || brg[b] == "0")
+                    hint = sprintf("matched by folder; Lidarr calls it \"%s\" — check, then: beet modify -a -M -y id:%s mb_releasegroupid=%s", lt[l], b, lfaid[l])
+                else
+                    hint = sprintf("matched by folder; release groups differ: beets %s, Lidarr %s (\"%s\")", brg[b], lfaid[l], lt[l])
+                for (j = 1; j <= nr; j++) {
+                    split(row[j], g, "\t")
+                    if (g[1] == "G" && g[5] == d) {
+                        row[i] = sprintf("D\t%s\t%s\t%s\t%s\tlid=%s files=%d/%d (%s)", b, g[3], g[4], d, l, ltf[l], ltc[l], hint)
+                        break
+                    }
+                }
+            } else {
+                inside = ""
+                for (p in mpath) if (p != "" && index(d, p "/") == 1) { inside = p; break }
+                if (inside != "")
+                    row[i] = sprintf("X\t-\t%s\t%s\t%s\tlid=%s inside beets album folder %s", f[3], f[4], d, l, inside)
+                else
+                    row[i] = sprintf("E\t-\t%s\t%s\t%s\tlid=%s files=%d/%d (files on disk, but no beets album there)", f[3], f[4], d, l, ltf[l], ltc[l])
+            }
+        }
+        for (i = 1; i <= nr; i++) {
+            split(row[i], f, "\t")
+            if (f[1] == "G" && (f[5] in drop)) continue
+            print row[i]
+        }
+    }' "$estats" "$BEETS_TSV" "$LIDARR_ALBUMS_TSV" "$REPORT_TSV" > "$tmp" \
+        && mv "$tmp" "$REPORT_TSV"
+    rm -f "$efiles" "$estats"
+}
+
+if [ "${E:-0}" -gt 0 ]; then
+    recheck_case_e
+    for c in D E G X; do
+        printf -v "$c" '%s' "$(grep -c -P "^$c\t" "$REPORT_TSV")"
+    done
+    [ "$X" -gt 0 ] && log "  $X Lidarr albums not compared (Compilations/Soundtracks, or inside a beets album folder)"
+fi
+
 log "results: A=$A  B=$B  C=$C  D=$D  E=$E  G=$G"
 log "report: $REPORT_TSV"
 
@@ -346,8 +441,8 @@ if [ "${C:-0}" -gt 0 ] && [ "$LIDARR_SYNC_DIAGNOSE_MAX" -gt 0 ]; then
 fi
 
 if [ "${E:-0}" -gt 0 ]; then
-    log "CRITICAL: $E Case-E rows (Lidarr expects files not on disk per beets) — top 10:"
-    grep -P '^E\t' "$REPORT_TSV" | head -10 | awk -F'\t' '{print "  E: " $3 " / " $4}' >> "$LOG"
+    log "CRITICAL: $E Case-E rows (Lidarr has files that beets does not track, or that are missing on disk) — top 10:"
+    grep -P '^E\t' "$REPORT_TSV" | head -10 | awk -F'\t' '{d=$6; sub(/^lid=[0-9]+ /, "", d); print "  E: " $3 " / " $4 " — " d}' >> "$LOG"
 fi
 
 # ntfy summary
