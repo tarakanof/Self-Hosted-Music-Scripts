@@ -298,7 +298,7 @@ log "report: $REPORT_TSV"
 # imports nothing) why it will not link the files in each folder, and replace
 # the generic hint with the actual cause.
 diagnose_case_c() {
-    local row bpath lpath resp nfiles reasons hint n=0 tmp="$REPORT_TSV.tmp"
+    local row bpath lpath resp nfiles nrej reasons hint n=0 tmp="$REPORT_TSV.tmp"
     while IFS= read -r row; do
         if [ "${row%%$'\t'*}" != "C" ] || [ "$n" -ge "$LIDARR_SYNC_DIAGNOSE_MAX" ]; then
             printf '%s\n' "$row"; continue
@@ -306,21 +306,22 @@ diagnose_case_c() {
         n=$((n + 1))
         bpath=$(cut -f5 <<<"$row")
         lpath="$LIDARR_MUSIC_ROOT${bpath#"$CONTAINER_MUSIC_ROOT"}"
-        if ! resp=$(curl -sf --max-time 120 -G -H "X-Api-Key: $KEY" \
+        if ! resp=$(curl -sf --max-time 30 -G -H "X-Api-Key: $KEY" \
                 "$LIDARR_URL/api/v1/manualimport" \
                 --data-urlencode "folder=$lpath" \
                 --data-urlencode "filterExistingFiles=false") \
-           || ! nfiles=$(jq 'length' <<<"$resp" 2>/dev/null); then
+           || ! jq -e 'type == "array"' <<<"$resp" >/dev/null 2>&1; then
             hint="needs RefreshArtist (could not query Lidarr import preview)"
-        elif [ "$nfiles" -eq 0 ]; then
+        elif nfiles=$(jq 'length' <<<"$resp"); [ "$nfiles" -eq 0 ]; then
             hint="Lidarr sees no audio files at $lpath — check path mapping"
         else
             # Most common rejection first, e.g. "Album match is not close
             # enough: 67.1 % vs 80 % [country, tracks]".
             reasons=$(jq -r '[.[].rejections[]?.reason] | group_by(.)
                 | sort_by(-length) | map("\(length)x \(.[0])") | join("; ")' <<<"$resp")
+            nrej=$(jq '[.[] | select((.rejections // []) | length > 0)] | length' <<<"$resp")
             if [ -n "$reasons" ]; then
-                hint="Lidarr rejects $nfiles files: $reasons — select the matching release in Lidarr (album → edit), or retag in beets"
+                hint="Lidarr rejects $nrej of $nfiles files: $reasons — select the matching release in Lidarr (album → edit), or retag in beets"
             else
                 hint="Lidarr accepts all $nfiles files but has not linked them — run Manual Import on $lpath"
             fi
@@ -334,6 +335,10 @@ diagnose_case_c() {
     done < "$REPORT_TSV" > "$tmp" && mv "$tmp" "$REPORT_TSV"
 }
 
+if ! [[ "$LIDARR_SYNC_DIAGNOSE_MAX" =~ ^[0-9]+$ ]]; then
+    log "WARN: LIDARR_SYNC_DIAGNOSE_MAX='$LIDARR_SYNC_DIAGNOSE_MAX' is not a number; using 20"
+    LIDARR_SYNC_DIAGNOSE_MAX=20
+fi
 if [ "${C:-0}" -gt 0 ] && [ "$LIDARR_SYNC_DIAGNOSE_MAX" -gt 0 ]; then
     log "diagnosing $C Case-C rows (max $LIDARR_SYNC_DIAGNOSE_MAX) via Lidarr import preview..."
     diagnose_case_c

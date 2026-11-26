@@ -143,13 +143,14 @@ VIDEO_MOVED=0
 SKIPPED_ARR=0
 ARR_SKIPPED_NOW=()
 ALL_NAMES_NOW=()
+TR_INFO_FAILED=0
 DUPLICATES=0
 STUCK=()
 declare -A LIDARR_NOTIFY_ARTISTS=()
 
 for ID in "${ALL_IDS[@]}"; do
     INFO=$("${TR[@]}" -t "$ID" -i 2>/dev/null)
-    [ -z "$INFO" ] && continue
+    [ -z "$INFO" ] && { TR_INFO_FAILED=1; continue; }
 
     NAME=$(tr_field "$INFO" "Name")
     ALL_NAMES_NOW+=("$NAME")
@@ -184,7 +185,7 @@ for ID in "${ALL_IDS[@]}"; do
     # pipeline target; user processes them separately.
     if should_skip_download_location "$LOCATION"; then
         # Seeding torrents stay here for weeks; log each one once, not hourly.
-        grep -qxF "$NAME" "$PIPELINE_ARR_SKIP_SEEN" 2>/dev/null || log "skip arr-managed: $NAME ($LOCATION)"
+        grep -qxF -- "$NAME" "$PIPELINE_ARR_SKIP_SEEN" 2>/dev/null || log "skip arr-managed: $NAME ($LOCATION)"
         ARR_SKIPPED_NOW+=("$NAME")
         SKIPPED_ARR=$((SKIPPED_ARR + 1))
         continue
@@ -505,8 +506,14 @@ mkdir -p "$(dirname "$PIPELINE_ARR_SKIP_SEEN")"
 # Finished/Idle, and dropping them on a Seeding run re-logged them next time.
 {
     printf '%s\n' "${ARR_SKIPPED_NOW[@]}"
-    if [ -f "$PIPELINE_ARR_SKIP_SEEN" ] && [ "${#ALL_NAMES_NOW[@]}" -gt 0 ]; then
-        grep -xFf <(printf '%s\n' "${ALL_NAMES_NOW[@]}") "$PIPELINE_ARR_SKIP_SEEN" || true
+    if [ -f "$PIPELINE_ARR_SKIP_SEEN" ]; then
+        # Prune only on a complete listing: a failed or partial Transmission
+        # query must not forget names and re-log every seeding torrent.
+        if [ "${#ALL_IDS[@]}" -eq 0 ] || [ "$TR_INFO_FAILED" -ne 0 ]; then
+            cat "$PIPELINE_ARR_SKIP_SEEN"
+        else
+            grep -xFf <(printf '%s\n' "${ALL_NAMES_NOW[@]}") "$PIPELINE_ARR_SKIP_SEEN" || true
+        fi
     fi
 } | sed '/^$/d' | sort -u > "$PIPELINE_ARR_SKIP_SEEN.tmp" \
     && mv "$PIPELINE_ARR_SKIP_SEEN.tmp" "$PIPELINE_ARR_SKIP_SEEN"
