@@ -300,22 +300,34 @@ G=$(echo "$counts" | awk -F'[\t=]' '/^COUNTS/{print $13}')
 # Ask Lidarr where each E album's files are, then reclassify:
 #   any file missing on disk           -> E, with the missing count
 #   files in a G row's folder          -> D, merged with that G row (dropped)
-#   excluded namespace, or a subfolder of a matched beets album -> X, not counted
+#   excluded namespace, or the folder (or a subfolder) of a matched beets
+#   album                             -> X, not counted
+#   a second Lidarr album in an already-paired G folder -> E, says so
 #   files on disk, no beets album      -> E, says so
 recheck_case_e() {
-    local efiles="$REPORT_TSV.efiles" estats="$REPORT_TSV.estats" tmp="$REPORT_TSV.tmp" l p
-    local -a args=()
-    while IFS= read -r l; do args+=(--data-urlencode "albumId=$l"); done < <(
+    local efiles="$REPORT_TSV.efiles" estats="$REPORT_TSV.estats" tmp="$REPORT_TSV.tmp" l p i resp
+    local -a lids=() args=()
+    mapfile -t lids < <(
         awk -F'\t' '$1 == "E" && match($6, /lid=[0-9]+/) { print substr($6, RSTART + 4, RLENGTH - 4) }' "$REPORT_TSV")
-    [ "${#args[@]}" -gt 0 ] || return 0
-    if ! curl -sf --max-time 60 -G -H "X-Api-Key: $KEY" "$LIDARR_URL/api/v1/trackfile" "${args[@]}" \
-            | jq -er '.[] | [.albumId, .path] | @tsv' > "$efiles"; then
-        log "WARN: could not list Lidarr track files; Case E rows left unchecked"
-        rm -f "$efiles"; return 0
-    fi
+    [ "${#lids[@]}" -gt 0 ] || return 0
+    # Batches keep the query string well under typical request-line limits.
+    : > "$efiles"
+    for ((i = 0; i < ${#lids[@]}; i += 200)); do
+        args=()
+        for l in "${lids[@]:i:200}"; do args+=(--data-urlencode "albumId=$l"); done
+        # Separate steps: without pipefail a curl failure would hide behind jq.
+        if ! resp=$(curl -sf --max-time 60 -G -H "X-Api-Key: $KEY" "$LIDARR_URL/api/v1/trackfile" "${args[@]}") \
+           || ! jq -r '.[] | [.albumId, .path] | join("\t")' <<<"$resp" >> "$efiles"; then
+            log "WARN: could not list Lidarr track files; Case E rows left unchecked"
+            rm -f "$efiles"; return 0
+        fi
+    done
+    [ -s "$efiles" ] || { log "  Lidarr returned no track files for the Case E albums"; rm -f "$efiles"; return 0; }
     # lid <TAB> folder (beets-side path) <TAB> 1 if the file exists on disk
     while IFS=$'\t' read -r l p; do
-        p="$CONTAINER_MUSIC_ROOT${p#"$LIDARR_MUSIC_ROOT"}"
+        if [ "$p" != "${p#"$LIDARR_MUSIC_ROOT/"}" ]; then
+            p="$CONTAINER_MUSIC_ROOT/${p#"$LIDARR_MUSIC_ROOT/"}"
+        fi
         printf '%s\t%s\t%d\n' "$l" "${p%/*}" "$([ -e "$(container_music_to_host_path "$p")" ] && echo 1 || echo 0)"
     done < "$efiles" > "$estats"
 
@@ -323,6 +335,7 @@ recheck_case_e() {
     FILENAME == ARGV[1] {                 # per-file stats; keep the majority folder
         nf[$1]++; if (!$3) miss[$1]++
         k = $1 SUBSEP $2
+        if (!(k in dc)) ndirs[$1]++
         if (++dc[k] > best[$1]) { best[$1] = dc[k]; dir[$1] = $2 }
         next
     }
@@ -330,8 +343,8 @@ recheck_case_e() {
     FILENAME == ARGV[3] { lt[$1] = $4; lfaid[$1] = $5; ltf[$1] = $8; ltc[$1] = $9; next }
     {                                                           # the report
         row[++nr] = $0
-        if ($1 == "G") gbid[$5] = $2
-        else if ($1 != "E") mpath[$5] = 1
+        if ($1 == "G") { gbid[$5] = $2; grow[$5] = nr }
+        else if ($1 != "E") { mpath[$5] = $2 }
     }
     END {
         for (i = 1; i <= nr; i++) {
@@ -343,35 +356,38 @@ recheck_case_e() {
             if (miss[l] > 0) {
                 row[i] = sprintf("E\t-\t%s\t%s\t%s\tlid=%s files=%d/%d (%d of %d Lidarr files missing on disk)",
                     f[3], f[4], d, l, ltf[l], ltc[l], miss[l], nf[l])
-            } else if (index(d, root "/Compilations/") == 1 || index(d, root "/Soundtracks/") == 1) {
+            } else if (index(d "/", root "/Compilations/") == 1 || index(d "/", root "/Soundtracks/") == 1) {
                 row[i] = sprintf("X\t-\t%s\t%s\t%s\tlid=%s excluded namespace (not compared)", f[3], f[4], d, l)
             } else if (d in gbid) {
-                b = gbid[d]; drop[d] = 1
-                if (brg[b] == "" || brg[b] == "0")
+                b = gbid[d]
+                if (d in paired) {
+                    # One beets album, two Lidarr albums: hint only once.
+                    row[i] = sprintf("E\t-\t%s\t%s\t%s\tlid=%s files=%d/%d (files in folder of beets id:%s, already paired with lid=%s)",
+                        f[3], f[4], d, l, ltf[l], ltc[l], b, paired[d])
+                    continue
+                }
+                paired[d] = l
+                if (ndirs[l] > 1)
+                    hint = sprintf("matched by folder, but Lidarr files are split across %d folders; Lidarr calls it \"%s\" — check in Lidarr first", ndirs[l], lt[l])
+                else if (brg[b] == "" || brg[b] == "0")
                     hint = sprintf("matched by folder; Lidarr calls it \"%s\" — check, then: beet modify -a -M -y id:%s mb_releasegroupid=%s", lt[l], b, lfaid[l])
                 else
                     hint = sprintf("matched by folder; release groups differ: beets %s, Lidarr %s (\"%s\")", brg[b], lfaid[l], lt[l])
-                for (j = 1; j <= nr; j++) {
-                    split(row[j], g, "\t")
-                    if (g[1] == "G" && g[5] == d) {
-                        row[i] = sprintf("D\t%s\t%s\t%s\t%s\tlid=%s files=%d/%d (%s)", b, g[3], g[4], d, l, ltf[l], ltc[l], hint)
-                        break
-                    }
-                }
+                split(row[grow[d]], g, "\t")
+                row[i] = sprintf("D\t%s\t%s\t%s\t%s\tlid=%s files=%d/%d (%s)", b, g[3], g[4], d, l, ltf[l], ltc[l], hint)
+                drop[grow[d]] = 1
             } else {
                 inside = ""
-                for (p in mpath) if (p != "" && index(d, p "/") == 1) { inside = p; break }
-                if (inside != "")
-                    row[i] = sprintf("X\t-\t%s\t%s\t%s\tlid=%s inside beets album folder %s", f[3], f[4], d, l, inside)
+                for (p in mpath) if (p != "" && index(d "/", p "/") == 1) { inside = p; break }
+                if (inside == d)
+                    row[i] = sprintf("X\t-\t%s\t%s\t%s\tlid=%s files in folder of matched beets album id:%s", f[3], f[4], d, l, mpath[inside])
+                else if (inside != "")
+                    row[i] = sprintf("X\t-\t%s\t%s\t%s\tlid=%s inside folder of matched beets album id:%s (%s)", f[3], f[4], d, l, mpath[inside], inside)
                 else
                     row[i] = sprintf("E\t-\t%s\t%s\t%s\tlid=%s files=%d/%d (files on disk, but no beets album there)", f[3], f[4], d, l, ltf[l], ltc[l])
             }
         }
-        for (i = 1; i <= nr; i++) {
-            split(row[i], f, "\t")
-            if (f[1] == "G" && (f[5] in drop)) continue
-            print row[i]
-        }
+        for (i = 1; i <= nr; i++) if (!(i in drop)) print row[i]
     }' "$estats" "$BEETS_TSV" "$LIDARR_ALBUMS_TSV" "$REPORT_TSV" > "$tmp" \
         && mv "$tmp" "$REPORT_TSV"
     rm -f "$efiles" "$estats"
