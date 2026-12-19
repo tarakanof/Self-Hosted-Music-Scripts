@@ -113,6 +113,20 @@ export LC_ALL="$MUSIC_PIPELINE_LOCALE"
 : "${PIPELINE_ARR_SKIP_SEEN:=$STATE_DIR/pipeline-arr-skipped.txt}"
 : "${BACKUP_RETENTION_DAYS:=30}"
 : "${BEETS_IMPORT_TIMEOUT:=1800}"
+# Retry handling: downloads whose import failed on a MusicBrainz error wait in
+# PIPELINE_RETRY_DIR (must be under HOST_COMPLETE so beets can see it) and are
+# retried hourly up to PIPELINE_MB_RETRY_MAX times before going to review.
+: "${PIPELINE_RETRY_DIR:=$HOST_COMPLETE/.retry}"
+: "${PIPELINE_MB_RETRY_MAX:=6}"
+# Review items are re-imported every PIPELINE_REVIEW_RETRY_DAYS days, at most
+# PIPELINE_REVIEW_RETRY_MAX times each (MusicBrainz data improves after release).
+: "${PIPELINE_REVIEW_RETRY_DAYS:=7}"
+: "${PIPELINE_REVIEW_RETRY_MAX:=4}"
+: "${PIPELINE_REVIEW_RETRY_STAMP:=$STATE_DIR/pipeline-review-retry.last}"
+# When Lidarr identifies the release, beets imports with --search-id and this
+# strong-recommendation distance threshold (0.25 = accept a 75% match).
+: "${BEETS_LIDARR_ID_THRESH:=0.25}"
+: "${LIDARR_ID_MAX_CANDIDATES:=5}"
 : "${SYNC_NORM_AWK:=$APP_ROOT/lib/sync-norm.awk}"
 
 # NOTE: `${VAR:=...}` defaults must not contain `{n}` interval quantifiers — the

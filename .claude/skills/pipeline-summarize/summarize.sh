@@ -61,7 +61,7 @@ fi
 
 echo "=== Aggregate over last $LAST run(s) ==="
 printf '%s\n' "$end_lines" | awk '
-    BEGIN { fields = "imported dup review video_moved failed arr_skipped stuck lidarr_notified" }
+    BEGIN { fields = "imported dup review deferred video_moved failed arr_skipped stuck lidarr_notified" }
     {
         for (i = 1; i <= NF; i++) {
             if (match($i, /^([a-z_]+)=([0-9]+)$/, m)) {

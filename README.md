@@ -15,7 +15,9 @@ host layout.
 - Classifies downloads as music or video.
 - Converts FLAC to ALAC before import.
 - Imports music through beets with MusicBrainz tagging and cover art.
-- Moves unmatched music to a review folder.
+- Uses the release Lidarr grabbed (`--search-id`) when it can identify the download.
+- Retries imports that failed on MusicBrainz errors, and periodically re-tries
+  review items, before leaving unmatched music in a review folder.
 - Moves video files into Movies, Series, or Anime folders.
 - Notifies ntfy for imports, duplicates, review items, failures, and summaries.
 - Reconciles beets, Lidarr, and the filesystem with read-only audit scripts.
@@ -92,6 +94,10 @@ The important settings are:
 | `LIDARR_URL` | Lidarr base URL. |
 | `LIDARR_KEY_FILE` | File containing the Lidarr API key. |
 | `NTFY_BASE_URL`, `NTFY_TOPIC`, `NTFY_TOKEN_FILE` | ntfy notification settings. |
+| `PIPELINE_RETRY_DIR` | Holding folder (under `HOST_COMPLETE`) for imports waiting on MusicBrainz. |
+| `PIPELINE_MB_RETRY_MAX` | Hourly retries after MusicBrainz errors before review. |
+| `PIPELINE_REVIEW_RETRY_DAYS` / `PIPELINE_REVIEW_RETRY_MAX` | How often, and how many times, review items are re-tried. A `.no-retry` file in a review folder excludes it. |
+| `BEETS_LIDARR_ID_THRESH` | beets match threshold when Lidarr supplies the release ID. |
 
 You can also run with a different config file:
 
@@ -125,6 +131,7 @@ Main importer:
 ```bash
 ./music-pipeline.sh
 DRY_RUN=1 ./music-pipeline.sh
+./music-pipeline.sh --retry-review   # re-try review items now instead of on schedule
 ```
 
 Reprocess existing library folders:

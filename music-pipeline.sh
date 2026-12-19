@@ -2,6 +2,9 @@
 # music-pipeline.sh — Automated torrent post-processing for Unraid.
 # Flow: Transmission finished → classify → Music via Beets (FLAC→ALAC + tag + art),
 # Video auto-moved to Media/{Movies,Series,Anime}, unmatched music → review quarantine.
+# beets is pointed at the release Lidarr grabbed when it can be identified;
+# imports that hit MusicBrainz errors wait in PIPELINE_RETRY_DIR and are retried
+# hourly, and review items are re-tried on a schedule (or with --retry-review).
 #
 # Runs hourly from /etc/cron.d/root via /boot/config/plugins/dynamix/music-pipeline.cron
 
@@ -15,6 +18,12 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 LOG="${LOG:-$PIPELINE_LOG}"
 LOCKFILE="${LOCKFILE:-$PIPELINE_LOCKFILE}"
 DRY_RUN="${DRY_RUN:-0}"    # DRY_RUN=1 logs actions without performing them
+FORCE_REVIEW_RETRY=0       # --retry-review: retry review items now, not on schedule
+case "${1:-}" in
+    --retry-review) FORCE_REVIEW_RETRY=1 ;;
+    "") ;;
+    *) echo "usage: $0 [--retry-review]" >&2; exit 2 ;;
+esac
 
 # --- Helpers ---
 log() {
@@ -113,6 +122,331 @@ get_tr_password() {
         | sed -n "s/^${TRANSMISSION_PASSWORD_ENV}=//p" | head -1
 }
 
+# Beets output that means MusicBrainz itself failed (503s, timeouts, refused
+# connections) rather than "no good match". Such imports are retried later.
+MB_ERROR_RE="Error searching MusicBrainz|Error in .MusicBrainz|host='musicbrainz\.org'"
+
+# Find the Lidarr album behind a download and set LIDARR_ARTIST, LIDARR_ALBUM
+# and LIDARR_IDS (MusicBrainz release IDs: Lidarr's monitored release first,
+# then other releases with the same track count). Matches by torrent hash in
+# Lidarr's grab history, then by Lidarr's title parser. Best-effort: on any
+# failure all three stay empty and beets searches on its own.
+lidarr_lookup_release() {
+    local hash="$1" title="$2" tracks="$3" key album_id="" album_json
+    LIDARR_ARTIST=""
+    LIDARR_ALBUM=""
+    LIDARR_IDS=()
+    [ -r "$LIDARR_KEY_FILE" ] || return 0
+    key=$(head -1 "$LIDARR_KEY_FILE")
+    [ -n "$key" ] || return 0
+    if [ -n "$hash" ]; then
+        album_id=$(curl -s -m 10 -G -H "X-Api-Key: $key" \
+            --data-urlencode "downloadId=${hash^^}" --data-urlencode "eventType=1" \
+            --data-urlencode "pageSize=1" "$LIDARR_URL/api/v1/history" 2>/dev/null \
+            | jq -r '.records[0].albumId // empty' 2>/dev/null)
+    fi
+    if ! [[ "$album_id" =~ ^[1-9][0-9]*$ ]] && [ -n "$title" ]; then
+        album_id=$(curl -s -m 10 -G -H "X-Api-Key: $key" --data-urlencode "title=$title" \
+            "$LIDARR_URL/api/v1/parse" 2>/dev/null \
+            | jq -r '.albums[0].id // empty' 2>/dev/null)
+    fi
+    [[ "$album_id" =~ ^[1-9][0-9]*$ ]] || return 0
+    album_json=$(curl -s -m 10 -H "X-Api-Key: $key" "$LIDARR_URL/api/v1/album/$album_id" 2>/dev/null)
+    mapfile -t LIDARR_IDS < <(printf '%s' "$album_json" | jq -r \
+        --argjson n "${tracks:-0}" --argjson max "$LIDARR_ID_MAX_CANDIDATES" '
+        [(.releases[]? | select(.monitored)),
+         (.releases[]? | select((.monitored | not) and .trackCount == $n))]
+        | map(.foreignReleaseId)
+        | reduce .[] as $id ([]; if any(.[]; . == $id) then . else . + [$id] end)
+        | .[:$max] | .[]' 2>/dev/null \
+        | grep -E '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+    [ "${#LIDARR_IDS[@]}" -gt 0 ] || return 0
+    LIDARR_ARTIST=$(printf '%s' "$album_json" | jq -r '.artist.artistName // empty' 2>/dev/null)
+    LIDARR_ALBUM=$(printf '%s' "$album_json" | jq -r '.title // empty' 2>/dev/null)
+}
+
+# Run one quiet beets import of a container path; sets BEETS_OUT and BEETS_RC.
+# Extra arguments are MusicBrainz release IDs: beets then only considers those
+# releases and accepts a match at BEETS_LIDARR_ID_THRESH instead of the
+# stricter global threshold, because Lidarr has already identified the album.
+run_beets_import() {
+    local path="$1"
+    shift
+    BEETS_OUT=$(docker exec -i -u "$BEETS_USER" "$BEETS_CONTAINER" bash -s \
+        "$BEETS_IMPORT_TIMEOUT" "$path" "$BEETS_LIDARR_ID_THRESH" "$@" <<'IMPORT_SH'
+timeout_s="$1"; path="$2"; thresh="$3"; shift 3
+if [ "$#" -eq 0 ]; then
+    timeout "$timeout_s" beet import -q -I -R "$path" 2>&1 </dev/null
+    exit $?
+fi
+overlay=$(mktemp /tmp/pipeline-beets-XXXXXX.yaml) || exit 1
+printf 'match:\n  strong_rec_thresh: %s\n' "$thresh" > "$overlay"
+args=()
+for id in "$@"; do args+=(--search-id "$id"); done
+timeout "$timeout_s" beet -c "$overlay" import -q -I -R "${args[@]}" "$path" 2>&1 </dev/null
+rc=$?
+rm -f "$overlay"
+exit $rc
+IMPORT_SH
+    )
+    BEETS_RC=$?
+    log "beets output (rc=$BEETS_RC${1:+, search-id x$#}): $BEETS_OUT"
+    if [ "$BEETS_RC" -eq 124 ]; then
+        log "WARN: beets import timed out after ${BEETS_IMPORT_TIMEOUT}s: $path"
+    elif [ "$BEETS_RC" -ne 0 ]; then
+        log "WARN: beets import exited with rc=$BEETS_RC: $path"
+    fi
+}
+
+# Move a folder to review with a reason. The torrent hash is kept so a later
+# review retry can still ask Lidarr which release it is.
+send_to_review() {
+    local src="$1" reason="$2" hash="$3" dest
+    mkdir -p "$REVIEW_DIR"
+    printf '%s\n' "$reason" > "$src/.review-reason" 2>/dev/null || true
+    [ -n "$hash" ] && printf '%s\n' "$hash" > "$src/.pipeline-hash" 2>/dev/null
+    rm -f "$src/.pipeline-attempts"
+    dest="$REVIEW_DIR/${src##*/}"
+    [ -e "$dest" ] && dest="$dest.$(date +%Y%m%d%H%M%S)"
+    if mv -f "$src" "$dest" 2>/dev/null; then
+        REVIEWED=$((REVIEWED + 1))
+    else
+        log "ERROR: could not move $src to review"
+        FAILED=$((FAILED + 1))
+    fi
+}
+
+# Park a folder in the retry dir (unless it is already there) and record the
+# attempt count; the next runs pick it up again.
+defer_to_retry() {
+    local src="$1" hash="$2" attempts="$3" dest
+    dest="$PIPELINE_RETRY_DIR/${src##*/}"
+    if [ "${src%/*}" != "$PIPELINE_RETRY_DIR" ]; then
+        mkdir -p "$PIPELINE_RETRY_DIR"
+        [ -e "$dest" ] && dest="$dest.$(date +%Y%m%d%H%M%S)"
+        if ! mv -f "$src" "$dest" 2>/dev/null; then
+            log "ERROR: could not move $src to retry dir — sending to review"
+            send_to_review "$src" "beets import failed on MusicBrainz errors" "$hash"
+            return
+        fi
+    fi
+    [ -n "$hash" ] && printf '%s\n' "$hash" > "$dest/.pipeline-hash" 2>/dev/null
+    printf '%s\n' "$attempts" > "$dest/.pipeline-attempts"
+    RETRY_SKIP_THIS_RUN["${dest##*/}"]=1
+    DEFERRED=$((DEFERRED + 1))
+}
+
+# Convert, sanitize and import one music folder, then route it: imported or
+# duplicate (source removed), deferred to the retry dir (MusicBrainz errors),
+# or review. $1 host folder under HOST_COMPLETE, $2 name (for logs and the
+# Lidarr title lookup), $3 torrent hash or "", $4 audio file count, $5 artist
+# hint for the Lidarr refresh.
+import_music() {
+    local SRC="$1" NAME="$2" HASH="$3" MUSIC_COUNT="$4" ARTIST_HINT="$5"
+    local REL="${SRC#"$HOST_COMPLETE"/}"
+    local CONT_PATH="$CONTAINER_DOWNLOADS_ROOT/$REL"
+    local CONV_OUT CONV_RC SANITIZE_OUT SANITIZE_RC ALL_OUT
+    local audio_left is_duplicate attempts artist
+
+    # Pre-convert FLAC → ALAC (all-or-nothing)
+    CONV_OUT=$(docker exec -i -u "$BEETS_USER" "$BEETS_CONTAINER" bash -s "$REL" "$CONTAINER_DOWNLOADS_ROOT" <<'CONVERT_SH'
+set -uo pipefail
+NAME="$1"
+DOWNLOADS_ROOT="$2"
+SRCDIR="$DOWNLOADS_ROOT/$NAME"
+FAIL=0
+CONVERTED=0
+while IFS= read -r -d '' f; do
+    tmp="${f%.flac}.m4a.tmp"
+    out="${f%.flac}.m4a"
+    if ffmpeg -nostdin -hide_banner -loglevel error -i "$f" -c:a alac -vn -f ipod "$tmp" </dev/null; then
+        codec=$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of default=nw=1:nk=1 "$tmp" 2>/dev/null)
+        if [ "$codec" = "alac" ]; then
+            mv -f "$tmp" "$out"
+            rm -f "$f"
+            CONVERTED=$((CONVERTED + 1))
+        else
+            rm -f "$tmp"
+            echo "VERIFY_FAIL: $f" >&2
+            FAIL=1
+        fi
+    else
+        rm -f "$tmp"
+        echo "CONVERT_FAIL: $f" >&2
+        FAIL=1
+    fi
+done < <(find "$SRCDIR" -type f -iname '*.flac' -print0)
+echo "CONVERTED=$CONVERTED"
+exit $FAIL
+CONVERT_SH
+    )
+    CONV_RC=$?
+
+    if [ $CONV_RC -ne 0 ]; then
+        log "FLAC conversion failed for $NAME: $CONV_OUT"
+        send_to_review "$SRC" "FLAC conversion failed" "$HASH"
+        ntfy "Review needed" "${NAME}: FLAC conversion failed" default "warning,musical_note"
+        return
+    fi
+
+    log "pre-conversion OK: $CONV_OUT"
+
+    # Pre-sanitize m4a chapter atoms. Mac/Quicktime-ripped ALAC sometimes
+    # has malformed `chpl` atoms that make mutagen (beets' metadata lib)
+    # mark the file as "unreadable" — beets silently skips it and the
+    # import sees a partial album. Lossless remux with ffmpeg fixes it.
+    # See CLAUDE.md § "unreadable file ... MP4 chapter atoms".
+    SANITIZE_OUT=$(docker exec -i -u "$BEETS_USER" "$BEETS_CONTAINER" bash -s "$REL" "$CONTAINER_DOWNLOADS_ROOT" <<'SANITIZE_SH'
+set -uo pipefail
+NAME="$1"
+DOWNLOADS_ROOT="$2"
+SRCDIR="$DOWNLOADS_ROOT/$NAME"
+FIXED=0
+FAILED=0
+while IFS= read -r -d '' f; do
+    if python3 -c "from mutagen import File; File(\"$f\")" 2>/dev/null; then
+        continue  # readable; leave alone
+    fi
+    tmp="${f%.m4a}.sanitize.m4a"
+    if ffmpeg -nostdin -hide_banner -loglevel error -i "$f" -map_chapters -1 -c copy -f ipod "$tmp" </dev/null; then
+        mv -f "$tmp" "$f"
+        FIXED=$((FIXED + 1))
+    else
+        rm -f "$tmp"
+        FAILED=$((FAILED + 1))
+        echo "SANITIZE_FAIL: $f" >&2
+    fi
+done < <(find "$SRCDIR" -type f -iname '*.m4a' -print0)
+echo "FIXED=$FIXED FAILED=$FAILED"
+SANITIZE_SH
+    )
+    SANITIZE_RC=$?
+    if [ "$SANITIZE_RC" -ne 0 ]; then
+        log "WARN: m4a sanitize had failures for $NAME: $SANITIZE_OUT"
+    elif [ -n "$SANITIZE_OUT" ] && ! [[ "$SANITIZE_OUT" =~ ^FIXED=0[[:space:]]FAILED=0$ ]]; then
+        log "m4a sanitize: $SANITIZE_OUT"
+    fi
+
+    # Import with beets. First against the release(s) Lidarr grabbed, if
+    # known; if that leaves audio behind, fall back to beets' own search.
+    ALL_OUT=""
+    lidarr_lookup_release "$HASH" "$NAME" "$MUSIC_COUNT"
+    if [ "${#LIDARR_IDS[@]}" -gt 0 ]; then
+        log "lidarr: $NAME is '$LIDARR_ARTIST - $LIDARR_ALBUM' (${#LIDARR_IDS[@]} release id(s))"
+        run_beets_import "$CONT_PATH" "${LIDARR_IDS[@]}"
+        ALL_OUT="$BEETS_OUT"
+    fi
+    audio_left=$(album_audio_count "$SRC")
+    if [ "$audio_left" -gt 0 ] && ! grep -q "already in the library" <<< "$ALL_OUT"; then
+        run_beets_import "$CONT_PATH"
+        ALL_OUT="$ALL_OUT"$'\n'"$BEETS_OUT"
+        audio_left=$(album_audio_count "$SRC")
+    fi
+
+    is_duplicate=0
+    if grep -q "already in the library" <<< "$ALL_OUT"; then
+        is_duplicate=1
+    fi
+
+    if [ "$audio_left" -eq 0 ]; then
+        # Success — clean up remaining non-audio files
+        log "beets import successful: $NAME"
+        rm -rf "$SRC"
+        IMPORTED=$((IMPORTED + 1))
+        ntfy "Imported" "${NAME}" low "white_check_mark,musical_note"
+        artist="${LIDARR_ARTIST:-$ARTIST_HINT}"
+        [ -n "$artist" ] && LIDARR_NOTIFY_ARTISTS["$artist"]=1
+    elif [ "$is_duplicate" -eq 1 ]; then
+        # Beets says it's already in the library — delete source, don't review
+        log "duplicate (already in library): $NAME — deleting source"
+        rm -rf "$SRC"
+        DUPLICATES=$((DUPLICATES + 1))
+        ntfy "Duplicate skipped" "${NAME}" low "recycle,musical_note"
+    elif grep -qE "$MB_ERROR_RE" <<< "$ALL_OUT"; then
+        # MusicBrainz was failing, so "skipped" says nothing about the match.
+        attempts=$(head -1 "$SRC/.pipeline-attempts" 2>/dev/null)
+        [[ "$attempts" =~ ^[0-9]+$ ]] || attempts=0
+        attempts=$((attempts + 1))
+        if [ "$attempts" -lt "$PIPELINE_MB_RETRY_MAX" ]; then
+            log "MusicBrainz errors during import of $NAME — retry $attempts/$PIPELINE_MB_RETRY_MAX next run"
+            defer_to_retry "$SRC" "$HASH" "$attempts"
+        else
+            log "beets skipped/failed after $attempts tries with MusicBrainz errors ($audio_left audio files remain): $NAME"
+            send_to_review "$SRC" "beets import skipped or failed (MusicBrainz errors on $attempts tries)" "$HASH"
+            ntfy "Review needed" "${NAME}: MusicBrainz kept failing" default "warning,musical_note"
+        fi
+    else
+        # Skipped or failed — move to review
+        log "beets skipped/failed ($audio_left audio files remain): $NAME"
+        send_to_review "$SRC" "beets import skipped or failed (no strong MB match)" "$HASH"
+        ntfy "Review needed" "${NAME}: no strong MusicBrainz match" default "warning,musical_note"
+    fi
+}
+
+# Every PIPELINE_REVIEW_RETRY_DAYS days (or with --retry-review), move review
+# folders the importer put there back into the retry dir for another attempt.
+# Skips folders without a .review-reason (human-placed or upgrade candidates),
+# with a .no-retry marker, or already tried PIPELINE_REVIEW_RETRY_MAX times.
+queue_review_retries() {
+    local d n dest queued=0
+    if [ "$FORCE_REVIEW_RETRY" -ne 1 ] && [ -f "$PIPELINE_REVIEW_RETRY_STAMP" ] \
+        && [ -z "$(find "$PIPELINE_REVIEW_RETRY_STAMP" -mtime +"$((PIPELINE_REVIEW_RETRY_DAYS - 1))" 2>/dev/null)" ]; then
+        return 0
+    fi
+    [ -d "$REVIEW_DIR" ] || return 0
+    for d in "$REVIEW_DIR"/*/; do
+        d="${d%/}"
+        [ -f "$d/.review-reason" ] || continue
+        [ -e "$d/.no-retry" ] && continue
+        n=$(head -1 "$d/.review-retries" 2>/dev/null)
+        [[ "$n" =~ ^[0-9]+$ ]] || n=0
+        [ "$n" -ge "$PIPELINE_REVIEW_RETRY_MAX" ] && continue
+        [ "$(album_audio_count "$d")" -gt 0 ] || continue
+        if [ "$DRY_RUN" = "1" ]; then
+            log "  DRY_RUN: would retry review item ${d##*/}"
+            continue
+        fi
+        mkdir -p "$PIPELINE_RETRY_DIR"
+        dest="$PIPELINE_RETRY_DIR/${d##*/}"
+        [ -e "$dest" ] && continue
+        printf '%s\n' "$((n + 1))" > "$d/.review-retries"
+        if mv -f "$d" "$dest" 2>/dev/null; then
+            log "review retry $((n + 1))/$PIPELINE_REVIEW_RETRY_MAX queued: ${d##*/}"
+            queued=$((queued + 1))
+        else
+            log "ERROR: could not move review item ${d##*/} to retry dir"
+        fi
+    done
+    [ "$DRY_RUN" = "1" ] || { mkdir -p "$(dirname "$PIPELINE_REVIEW_RETRY_STAMP")"; touch "$PIPELINE_REVIEW_RETRY_STAMP"; }
+    log "review retry: queued $queued item(s)"
+}
+
+# Re-import everything waiting in the retry dir, except folders parked there
+# during this same run.
+process_retry_dir() {
+    local d base count hash
+    [ -d "$PIPELINE_RETRY_DIR" ] || return 0
+    for d in "$PIPELINE_RETRY_DIR"/*/; do
+        [ -d "$d" ] || continue
+        d="${d%/}"
+        base="${d##*/}"
+        [ -n "${RETRY_SKIP_THIS_RUN[$base]:-}" ] && continue
+        count=$(album_audio_count "$d")
+        if [ "$count" -eq 0 ]; then
+            log "retry: no audio files left in $base — moving to review"
+            [ "$DRY_RUN" = "1" ] || send_to_review "$d" "retry folder had no audio files" ""
+            continue
+        fi
+        hash=$(head -1 "$d/.pipeline-hash" 2>/dev/null)
+        log "retrying: $base ($count audio files)"
+        if [ "$DRY_RUN" = "1" ]; then
+            log "  DRY_RUN: would import $d"
+            continue
+        fi
+        import_music "$d" "$base" "$hash" "$count" ""
+    done
+}
+
 # --- Single-instance lock ---
 exec 200>"$LOCKFILE"
 flock -n 200 || exit 0
@@ -145,8 +479,11 @@ ARR_SKIPPED_NOW=()
 ALL_NAMES_NOW=()
 TR_INFO_FAILED=0
 DUPLICATES=0
+DEFERRED=0
 STUCK=()
 declare -A LIDARR_NOTIFY_ARTISTS=()
+declare -A RETRY_SKIP_THIS_RUN=()
+LIDARR_IDS=()
 
 for ID in "${ALL_IDS[@]}"; do
     INFO=$("${TR[@]}" -t "$ID" -i 2>/dev/null)
@@ -158,6 +495,9 @@ for ID in "${ALL_IDS[@]}"; do
     LOCATION=$(tr_field "$INFO" "Location")
     RATIO=$(tr_field "$INFO" "Ratio")
     PERCENT=$(tr_field "$INFO" "Percent Done")
+    HASH=$(tr_field "$INFO" "Hash")
+    TORRENT_NAME="$NAME"
+    PC_ALBUMARTIST=""
 
     # Track stuck torrents (for end-of-run report)
     # Truncate to an integer: Transmission reports percentDone as a float
@@ -332,131 +672,7 @@ for ID in "${ALL_IDS[@]}"; do
             fi
         fi
 
-        # Pre-convert FLAC → ALAC (all-or-nothing)
-        CONV_OUT=$(docker exec -i -u "$BEETS_USER" "$BEETS_CONTAINER" bash -s "$NAME" "$CONTAINER_DOWNLOADS_ROOT" <<'CONVERT_SH'
-set -uo pipefail
-NAME="$1"
-DOWNLOADS_ROOT="$2"
-SRCDIR="$DOWNLOADS_ROOT/$NAME"
-FAIL=0
-CONVERTED=0
-while IFS= read -r -d '' f; do
-    tmp="${f%.flac}.m4a.tmp"
-    out="${f%.flac}.m4a"
-    if ffmpeg -nostdin -hide_banner -loglevel error -i "$f" -c:a alac -vn -f ipod "$tmp" </dev/null; then
-        codec=$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of default=nw=1:nk=1 "$tmp" 2>/dev/null)
-        if [ "$codec" = "alac" ]; then
-            mv -f "$tmp" "$out"
-            rm -f "$f"
-            CONVERTED=$((CONVERTED + 1))
-        else
-            rm -f "$tmp"
-            echo "VERIFY_FAIL: $f" >&2
-            FAIL=1
-        fi
-    else
-        rm -f "$tmp"
-        echo "CONVERT_FAIL: $f" >&2
-        FAIL=1
-    fi
-done < <(find "$SRCDIR" -type f -iname '*.flac' -print0)
-echo "CONVERTED=$CONVERTED"
-exit $FAIL
-CONVERT_SH
-        )
-        CONV_RC=$?
-
-        if [ $CONV_RC -ne 0 ]; then
-            log "FLAC conversion failed for $NAME: $CONV_OUT"
-            mkdir -p "$REVIEW_DIR"
-            printf '%s\n' "FLAC conversion failed" > "$SRC/.review-reason" 2>/dev/null || true
-            mv -f "$SRC" "$REVIEW_DIR/" 2>/dev/null || log "ERROR: could not move $SRC to review"
-            REVIEWED=$((REVIEWED + 1))
-            ntfy "Review needed" "${NAME}: FLAC conversion failed" default "warning,musical_note"
-            continue
-        fi
-
-        log "pre-conversion OK: $CONV_OUT"
-
-        # Pre-sanitize m4a chapter atoms. Mac/Quicktime-ripped ALAC sometimes
-        # has malformed `chpl` atoms that make mutagen (beets' metadata lib)
-        # mark the file as "unreadable" — beets silently skips it and the
-        # import sees a partial album. Lossless remux with ffmpeg fixes it.
-        # See CLAUDE.md § "unreadable file ... MP4 chapter atoms".
-        SANITIZE_OUT=$(docker exec -i -u "$BEETS_USER" "$BEETS_CONTAINER" bash -s "$NAME" "$CONTAINER_DOWNLOADS_ROOT" <<'SANITIZE_SH'
-set -uo pipefail
-NAME="$1"
-DOWNLOADS_ROOT="$2"
-SRCDIR="$DOWNLOADS_ROOT/$NAME"
-FIXED=0
-FAILED=0
-while IFS= read -r -d '' f; do
-    if python3 -c "from mutagen import File; File(\"$f\")" 2>/dev/null; then
-        continue  # readable; leave alone
-    fi
-    tmp="${f%.m4a}.sanitize.m4a"
-    if ffmpeg -nostdin -hide_banner -loglevel error -i "$f" -map_chapters -1 -c copy -f ipod "$tmp" </dev/null; then
-        mv -f "$tmp" "$f"
-        FIXED=$((FIXED + 1))
-    else
-        rm -f "$tmp"
-        FAILED=$((FAILED + 1))
-        echo "SANITIZE_FAIL: $f" >&2
-    fi
-done < <(find "$SRCDIR" -type f -iname '*.m4a' -print0)
-echo "FIXED=$FIXED FAILED=$FAILED"
-SANITIZE_SH
-        )
-        SANITIZE_RC=$?
-        if [ "$SANITIZE_RC" -ne 0 ]; then
-            log "WARN: m4a sanitize had failures for $NAME: $SANITIZE_OUT"
-        elif [ -n "$SANITIZE_OUT" ] && ! [[ "$SANITIZE_OUT" =~ ^FIXED=0[[:space:]]FAILED=0$ ]]; then
-            log "m4a sanitize: $SANITIZE_OUT"
-        fi
-
-        # Import with beets (quiet, timeout). Capture exit code so we can
-        # distinguish "no match → review" from "timeout/crash → review".
-        BEETS_OUT=$(docker exec -i -u "$BEETS_USER" "$BEETS_CONTAINER" bash -s "$BEETS_IMPORT_TIMEOUT" "$CONTAINER_DOWNLOADS_ROOT/$NAME" <<'IMPORT_SH'
-timeout "$1" beet import -q -I -R "$2" 2>&1 </dev/null
-IMPORT_SH
-        )
-        BEETS_RC=$?
-        log "beets output (rc=$BEETS_RC): $BEETS_OUT"
-        if [ "$BEETS_RC" -eq 124 ]; then
-            log "WARN: beets import timed out after ${BEETS_IMPORT_TIMEOUT}s: $NAME"
-        elif [ "$BEETS_RC" -ne 0 ]; then
-            log "WARN: beets import exited with rc=$BEETS_RC: $NAME"
-        fi
-
-        # Success check: no audio files left in source
-        audio_left=$(find "$SRC" -type f 2>/dev/null | grep -iE "$MUSIC_RE" | wc -l)
-        is_duplicate=0
-        if printf '%s' "$BEETS_OUT" | grep -q "already in the library"; then
-            is_duplicate=1
-        fi
-
-        if [ "$audio_left" -eq 0 ]; then
-            # Success — clean up remaining non-audio files
-            log "beets import successful: $NAME"
-            rm -rf "$SRC"
-            IMPORTED=$((IMPORTED + 1))
-            ntfy "Imported" "${NAME}" low "white_check_mark,musical_note"
-            [ -n "${PC_ALBUMARTIST:-}" ] && LIDARR_NOTIFY_ARTISTS["$PC_ALBUMARTIST"]=1
-        elif [ "$is_duplicate" -eq 1 ]; then
-            # Beets says it's already in the library — delete source, don't review
-            log "duplicate (already in library): $NAME — deleting source"
-            rm -rf "$SRC"
-            DUPLICATES=$((DUPLICATES + 1))
-            ntfy "Duplicate skipped" "${NAME}" low "recycle,musical_note"
-        else
-            # Skipped or failed — move to review
-            log "beets skipped/failed ($audio_left audio files remain): $NAME"
-            mkdir -p "$REVIEW_DIR"
-            printf '%s\n' "beets import skipped or failed (no strong MB match)" > "$SRC/.review-reason" 2>/dev/null || true
-            mv -f "$SRC" "$REVIEW_DIR/" 2>/dev/null || log "ERROR: could not move $SRC to review"
-            REVIEWED=$((REVIEWED + 1))
-            ntfy "Review needed" "${NAME}: no strong MusicBrainz match" default "warning,musical_note"
-        fi
+        import_music "$SRC" "$TORRENT_NAME" "$HASH" "$MUSIC_COUNT" "${PC_ALBUMARTIST:-}"
         continue
     fi
 
@@ -485,6 +701,10 @@ IMPORT_SH
     log "UNKNOWN content type: $NAME (music=$MUSIC_COUNT video=$VIDEO_COUNT) — leaving in place"
     ntfy "Review needed" "Unknown content: $NAME" default "warning,musical_note"
 done
+
+# --- Retries: review items on schedule, then everything in the retry dir ---
+queue_review_retries
+process_retry_dir
 
 # --- Report stuck torrents ---
 if [ "${#STUCK[@]}" -gt 0 ]; then
@@ -519,7 +739,7 @@ mkdir -p "$(dirname "$PIPELINE_ARR_SKIP_SEEN")"
     && mv "$PIPELINE_ARR_SKIP_SEEN.tmp" "$PIPELINE_ARR_SKIP_SEEN"
 
 # --- Summary + ntfy ---
-SUMMARY="imported=$IMPORTED dup=$DUPLICATES review=$REVIEWED video_moved=$VIDEO_MOVED failed=$FAILED arr_skipped=$SKIPPED_ARR stuck=${#STUCK[@]} lidarr_notified=${#LIDARR_NOTIFY_ARTISTS[@]}"
+SUMMARY="imported=$IMPORTED dup=$DUPLICATES review=$REVIEWED deferred=$DEFERRED video_moved=$VIDEO_MOVED failed=$FAILED arr_skipped=$SKIPPED_ARR stuck=${#STUCK[@]} lidarr_notified=${#LIDARR_NOTIFY_ARTISTS[@]}"
 log "=== pipeline run end: $SUMMARY ==="
 
 if [ $((IMPORTED + REVIEWED + VIDEO_MOVED + FAILED + DUPLICATES)) -gt 0 ]; then
