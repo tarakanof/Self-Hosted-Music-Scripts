@@ -127,6 +127,14 @@ export LC_ALL="$MUSIC_PIPELINE_LOCALE"
 # strong-recommendation distance threshold (0.25 = accept a 75% match).
 : "${BEETS_LIDARR_ID_THRESH:=0.25}"
 : "${LIDARR_ID_MAX_CANDIDATES:=5}"
+# After an import: retag albums that landed outside the artist folder Lidarr
+# uses (1 = on), and handle a second copy of a release group already in the
+# library: remove (default), keep (log + notify only), or off.
+: "${PIPELINE_FIX_SPLIT_ARTIST:=1}"
+: "${PIPELINE_RG_DUPLICATES:=remove}"
+# Minimum % of the new album's track titles found on the existing one for it
+# to count as a copy rather than another edition in the same release group.
+: "${PIPELINE_RG_DUP_MIN_OVERLAP:=90}"
 : "${SYNC_NORM_AWK:=$APP_ROOT/lib/sync-norm.awk}"
 
 # NOTE: `${VAR:=...}` defaults must not contain `{n}` interval quantifiers — the

@@ -131,10 +131,15 @@ MB_ERROR_RE="Error searching MusicBrainz|Error in .MusicBrainz|host='musicbrainz
 # then other releases with the same track count). Matches by torrent hash in
 # Lidarr's grab history, then by Lidarr's title parser. Best-effort: on any
 # failure all three stay empty and beets searches on its own.
+# LIDARR_ARTIST_DIR is the artist folder name Lidarr uses under
+# LIDARR_MUSIC_ROOT and LIDARR_RGID its MusicBrainz release group; both are
+# used to catch imports that split an artist folder.
 lidarr_lookup_release() {
     local hash="$1" title="$2" tracks="$3" key album_id="" album_json
     LIDARR_ARTIST=""
     LIDARR_ALBUM=""
+    LIDARR_ARTIST_DIR=""
+    LIDARR_RGID=""
     LIDARR_IDS=()
     [ -r "$LIDARR_KEY_FILE" ] || return 0
     key=$(head -1 "$LIDARR_KEY_FILE")
@@ -163,6 +168,13 @@ lidarr_lookup_release() {
     [ "${#LIDARR_IDS[@]}" -gt 0 ] || return 0
     LIDARR_ARTIST=$(printf '%s' "$album_json" | jq -r '.artist.artistName // empty' 2>/dev/null)
     LIDARR_ALBUM=$(printf '%s' "$album_json" | jq -r '.title // empty' 2>/dev/null)
+    LIDARR_RGID=$(printf '%s' "$album_json" | jq -r '.foreignAlbumId // empty' 2>/dev/null)
+    local artist_path
+    artist_path=$(printf '%s' "$album_json" | jq -r '.artist.path // empty' 2>/dev/null)
+    artist_path="${artist_path%/}"
+    if [ "${artist_path%/*}" = "${LIDARR_MUSIC_ROOT%/}" ] && [ -n "${artist_path##*/}" ]; then
+        LIDARR_ARTIST_DIR="${artist_path##*/}"
+    fi
 }
 
 # Run one quiet beets import of a container path; sets BEETS_OUT and BEETS_RC.
@@ -236,6 +248,137 @@ defer_to_retry() {
     DEFERRED=$((DEFERRED + 1))
 }
 
+beet_exec() {
+    docker exec -u "$BEETS_USER" "$BEETS_CONTAINER" beet "$@" 2>/dev/null
+}
+
+# Highest beets album id; albums above it after an import are the new ones.
+beets_max_album_id() {
+    beet_exec ls -a -f '$id' | sort -n | tail -1
+}
+
+# Track count and best quality (bitdepth * 10^6 + samplerate) of one album.
+beets_album_shape() {
+    beet_exec ls -f '$bitdepth $samplerate' "album_id::^$1\$" \
+        | awk '{ n++; q = $1 * 1000000 + $2; if (q > best) best = q } END { printf "%d %d\n", n, best }'
+}
+
+# True when every track of a beets album exists on disk.
+beets_album_files_present() {
+    local p missing=0 any=0
+    while IFS= read -r p; do
+        any=1
+        [ -f "$(container_music_to_host_path "$p")" ] || { missing=1; break; }
+    done < <(beet_exec ls -f '$path' "album_id::^$1\$")
+    [ "$any" -eq 1 ] && [ "$missing" -eq 0 ]
+}
+
+# If a new album landed in a different artist folder than the one Lidarr uses
+# for that artist (MusicBrainz credits like "X & Y", or a native-script name),
+# retag it with the albumartist the albums already in Lidarr's folder use, so
+# beets moves it there. Only when beets matched the same release group Lidarr
+# grabbed, Lidarr's folder already holds beets albums, and original_year is
+# set (the path template drops the year suffix otherwise).
+fix_split_artist() {
+    local id="$1" row aa year rgid path artist_dir canonical
+    [ "$PIPELINE_FIX_SPLIT_ARTIST" = "1" ] || return 0
+    [ -n "$LIDARR_ARTIST_DIR" ] && [ -n "$LIDARR_RGID" ] || return 0
+    row=$(beet_exec ls -a -f $'$albumartist\t$original_year\t$mb_releasegroupid\t$path' "id:$id")
+    IFS=$'\t' read -r aa year rgid path <<< "$row"
+    [ "$rgid" = "$LIDARR_RGID" ] || return 0
+    case "$path" in "${CONTAINER_MUSIC_ROOT%/}"/*/*) ;; *) return 0 ;; esac
+    artist_dir="${path#"${CONTAINER_MUSIC_ROOT%/}"/}"
+    artist_dir="${artist_dir%%/*}"
+    [ "$artist_dir" = "$LIDARR_ARTIST_DIR" ] && return 0
+    case "$artist_dir" in Compilations|Soundtracks|Non-Album) return 0 ;; esac
+    canonical=$(beet_exec ls -a -f '$albumartist' "path:${CONTAINER_MUSIC_ROOT%/}/$LIDARR_ARTIST_DIR" \
+        | sort | uniq -c | sort -rn | head -1 | sed -E 's/^ *[0-9]+ //')
+    if [ -z "$canonical" ]; then
+        log "split artist: '$aa' (id:$id) is not in Lidarr's folder '$LIDARR_ARTIST_DIR', which has no beets albums — left as is"
+        return 0
+    fi
+    # beet modify expands $ and % as template syntax; leave such names alone.
+    case "$canonical" in
+        *'$'*|*%*)
+            log "split artist: '$canonical' has template characters — not retagging id:$id"
+            return 0 ;;
+    esac
+    if ! [[ "$year" =~ ^[1-9][0-9]{3}$ ]]; then
+        log "split artist: id:$id has no original_year — not retagging '$aa' → '$canonical'"
+        return 0
+    fi
+    if beet_exec modify -a -y "id:$id" "albumartist=$canonical" "original_year=$year" >/dev/null; then
+        log "split artist: id:$id albumartist '$aa' → '$canonical' (moved into $LIDARR_ARTIST_DIR/)"
+    else
+        log "WARN: split artist: retag of id:$id to '$canonical' failed"
+    fi
+}
+
+# Track titles of one album, normalized (lowercase, letters/digits only; any
+# script, so cron must run with a UTF-8 locale, which lib/config.sh sets).
+beets_album_titles() {
+    beet_exec ls -f '$title' "album_id::^$1\$" \
+        | awk '{ s = tolower($0); gsub(/[^[:alnum:]]/, "", s); if (s != "") print s }' | sort -u
+}
+
+# Percentage of album $1's track titles that also appear on album $2.
+beets_title_overlap() {
+    local new old total common
+    new=$(beets_album_titles "$1")
+    old=$(beets_album_titles "$2")
+    total=$(grep -c . <<< "$new")
+    [ "$total" -gt 0 ] || { echo 0; return; }
+    common=$(comm -12 <(printf '%s\n' "$new") <(printf '%s\n' "$old") | grep -c .)
+    echo $((common * 100 / total))
+}
+
+# If another beets album has the same MusicBrainz release group and nearly
+# the same track titles, the import was a second copy whose album title
+# differed (beets' own check needs an exact title match). A release group also
+# holds remix albums, separate discs and anniversary editions, hence the title
+# check. Keep the new copy when it has more tracks or better quality, and say
+# so; otherwise remove it, but only if the old one is complete on disk.
+# Returns 1 when the new album was removed.
+check_release_group_duplicate() {
+    local id="$1" rgid other best="" best_pct=-1 pct new_n new_q old_n old_q
+    [ "$PIPELINE_RG_DUPLICATES" = "remove" ] || [ "$PIPELINE_RG_DUPLICATES" = "keep" ] || return 0
+    rgid=$(beet_exec ls -a -f '$mb_releasegroupid' "id:$id")
+    [[ "$rgid" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || return 0
+    while IFS= read -r other; do
+        [[ "$other" =~ ^[0-9]+$ ]] && [ "$other" != "$id" ] || continue
+        pct=$(beets_title_overlap "$id" "$other")
+        [ "$pct" -gt "$best_pct" ] && { best="$other"; best_pct="$pct"; }
+    done < <(beet_exec ls -a -f '$id' "mb_releasegroupid:$rgid")
+    [ -n "$best" ] || return 0
+    if [ "$best_pct" -lt "$PIPELINE_RG_DUP_MIN_OVERLAP" ]; then
+        log "release-group match: id:$id shares a release group with id:$best but only $best_pct% of its track titles — kept (different edition)"
+        return 0
+    fi
+    read -r new_n new_q <<< "$(beets_album_shape "$id")"
+    read -r old_n old_q <<< "$(beets_album_shape "$best")"
+    if [ "$new_n" -gt "$old_n" ] || [ "$new_q" -gt "$old_q" ]; then
+        log "release-group match: id:$id ($new_n tracks) vs existing id:$best ($old_n tracks, $best_pct% same titles) — kept both, new copy is bigger or better"
+        ntfy "Possible upgrade" "$NAME: beets album id:$id vs existing id:$best — both kept" default "mag,musical_note"
+        return 0
+    fi
+    if [ "$PIPELINE_RG_DUPLICATES" != "remove" ]; then
+        log "release-group duplicate: id:$id duplicates id:$best ($best_pct% same titles) — kept (PIPELINE_RG_DUPLICATES=keep)"
+        ntfy "Duplicate imported" "$NAME: beets album id:$id duplicates id:$best" default "recycle,musical_note"
+        return 0
+    fi
+    if ! beets_album_files_present "$best"; then
+        log "release-group duplicate: id:$id duplicates id:$best, but id:$best has files missing — kept both"
+        ntfy "Duplicate imported" "$NAME: id:$id duplicates id:$best (old copy has missing files)" default "warning,musical_note"
+        return 0
+    fi
+    if beet_exec remove -a -d -f "id:$id" >/dev/null; then
+        log "release-group duplicate: removed new id:$id ($new_n tracks), library already has id:$best ($old_n tracks, $best_pct% same titles)"
+        return 1
+    fi
+    log "WARN: could not remove duplicate album id:$id"
+    return 0
+}
+
 # Convert, sanitize and import one music folder, then route it: imported or
 # duplicate (source removed), deferred to the retry dir (MusicBrainz errors),
 # or review. $1 host folder under HOST_COMPLETE, $2 name (for logs and the
@@ -246,7 +389,7 @@ import_music() {
     local REL="${SRC#"$HOST_COMPLETE"/}"
     local CONT_PATH="$CONTAINER_DOWNLOADS_ROOT/$REL"
     local CONV_OUT CONV_RC SANITIZE_OUT SANITIZE_RC ALL_OUT
-    local audio_left is_duplicate attempts artist
+    local audio_left is_duplicate attempts artist before_max kept new_id
 
     # Pre-convert FLAC → ALAC (all-or-nothing)
     CONV_OUT=$(docker exec -i -u "$BEETS_USER" "$BEETS_CONTAINER" bash -s "$REL" "$CONTAINER_DOWNLOADS_ROOT" <<'CONVERT_SH'
@@ -330,6 +473,7 @@ SANITIZE_SH
     # Import with beets. First against the release(s) Lidarr grabbed, if
     # known; if that leaves audio behind, fall back to beets' own search.
     ALL_OUT=""
+    before_max=$(beets_max_album_id)
     lidarr_lookup_release "$HASH" "$NAME" "$MUSIC_COUNT"
     if [ "${#LIDARR_IDS[@]}" -gt 0 ]; then
         log "lidarr: $NAME is '$LIDARR_ARTIST - $LIDARR_ALBUM' (${#LIDARR_IDS[@]} release id(s))"
@@ -352,10 +496,30 @@ SANITIZE_SH
         # Success — clean up remaining non-audio files
         log "beets import successful: $NAME"
         rm -rf "$SRC"
-        IMPORTED=$((IMPORTED + 1))
-        ntfy "Imported" "${NAME}" low "white_check_mark,musical_note"
-        artist="${LIDARR_ARTIST:-$ARTIST_HINT}"
-        [ -n "$artist" ] && LIDARR_NOTIFY_ARTISTS["$artist"]=1
+        # Post-import checks on the album(s) this import created. Skipped if
+        # the pre-import max id is unknown: "id:1.." would select everything.
+        kept=1
+        if [[ "$before_max" =~ ^[0-9]+$ ]]; then
+            while IFS= read -r new_id; do
+                [[ "$new_id" =~ ^[0-9]+$ ]] && [ "$new_id" -gt "$before_max" ] || continue
+                if check_release_group_duplicate "$new_id"; then
+                    fix_split_artist "$new_id"
+                else
+                    kept=0
+                fi
+            done < <(beet_exec ls -a -f '$id' "id:$((before_max + 1)).." | sort -n)
+        else
+            log "WARN: could not read beets max album id — post-import checks skipped for $NAME"
+        fi
+        if [ "$kept" -eq 1 ]; then
+            IMPORTED=$((IMPORTED + 1))
+            ntfy "Imported" "${NAME}" low "white_check_mark,musical_note"
+            artist="${LIDARR_ARTIST:-$ARTIST_HINT}"
+            [ -n "$artist" ] && LIDARR_NOTIFY_ARTISTS["$artist"]=1
+        else
+            DUPLICATES=$((DUPLICATES + 1))
+            ntfy "Duplicate skipped" "${NAME} (same release group already in library)" low "recycle,musical_note"
+        fi
     elif [ "$is_duplicate" -eq 1 ]; then
         # Beets says it's already in the library — delete source, don't review
         log "duplicate (already in library): $NAME — deleting source"

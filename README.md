@@ -98,6 +98,8 @@ The important settings are:
 | `PIPELINE_MB_RETRY_MAX` | Hourly retries after MusicBrainz errors before review. |
 | `PIPELINE_REVIEW_RETRY_DAYS` / `PIPELINE_REVIEW_RETRY_MAX` | How often, and how many times, review items are re-tried. A `.no-retry` file in a review folder excludes it. |
 | `BEETS_LIDARR_ID_THRESH` | beets match threshold when Lidarr supplies the release ID. |
+| `PIPELINE_FIX_SPLIT_ARTIST` | Retag an import that lands outside the artist folder Lidarr uses (e.g. "X & Y" credits). |
+| `PIPELINE_RG_DUPLICATES` / `PIPELINE_RG_DUP_MIN_OVERLAP` | A second copy of a release group already in the library (at least that % of track titles shared): `remove` (kept if bigger/better, or if the old copy is incomplete), `keep`, or `off`. |
 
 You can also run with a different config file:
 
